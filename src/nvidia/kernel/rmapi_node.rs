@@ -5346,6 +5346,37 @@ pub unsafe extern "C" fn nv_rs_rmapi_copy_fault(
     }
 }
 
+/// Delivers an ACPI `0xc0` notification on `\_SB.NPCF` to any registered `NV2080_NOTIFIERS_NVPCF` (`0xb1`) OS event.
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_notify_nvpcf(node: *mut Node) {
+    use nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK;
+    use nv_rs_core::rmapi::memory::OsMemory;
+    unsafe {
+        if !valid(node) {
+            return;
+        }
+        let node = &mut *node;
+        let mut os_mem = KernelOs;
+        for ev in node.classes.events.events.iter().flatten() {
+            if (ev.notify_index & NOTIFY_INDEX_MASK) == 0xb1 {
+                if let Some(os) = node
+                    .classes
+                    .events
+                    .os
+                    .iter()
+                    .flatten()
+                    .find(|o| o.serial == ev.record)
+                {
+                    os_mem.post_os_event_file(os.file);
+                }
+            }
+        }
+    }
+}
+
 /// The file identified by `owner` was released: its clients are freed.
 ///
 /// # Safety

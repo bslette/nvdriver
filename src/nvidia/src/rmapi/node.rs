@@ -310,6 +310,10 @@ pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc
     pending_post_dma_record: Option<crate::rmapi::gpu::DmaMapRecord>,
     /// Saved transactional VA-table slot for `pending_post_dma_record`.
     pending_post_dma_va_slot: Option<(usize, Option<memory::DmaMapping>)>,
+    /// Scratch buffer for NVPCF 1x/2x ACPI DSM evaluations (never on the stack).
+    nvpcf_scratch: [u8; 256],
+    /// Cached `_DSM(..., func=0)` bitmasks for NVPCF `1x`/`2x`/`3x` revisions.
+    nvpcf_dsm: crate::rmapi::nvpcf::DsmCache,
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
@@ -436,6 +440,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_nice: GpuNiceTable::new(),
             pending_post_dma_record: None,
             pending_post_dma_va_slot: None,
+            nvpcf_scratch: [0u8; 256],
+            nvpcf_dsm: crate::rmapi::nvpcf::DsmCache::new(),
         }
     }
 
@@ -1038,6 +1044,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 input: ptr,
                 output: ptr,
                 len: len as usize,
+            });
+        }
+        if cmd == crate::rmapi::nvpcf::CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO {
+            return crate::rmapi::nvpcf::nested_plan(params).map(|(input, output, len)| Nested {
+                input,
+                output,
+                len,
             });
         }
         None
@@ -4848,6 +4861,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             && request.cmd != memory::CMD_ADDR_SPACE_TYPE
             && request.cmd != 0x275
         {
+            if request.cmd == crate::rmapi::nvpcf::CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO {
+                let expected = match self.server.control_plan(caller, request) {
+                    ControlPlan::Done(st) => return st,
+                    ControlPlan::Copy(size) => size,
+                };
+                if params.len() != expected {
+                    return status::INVALID_ARGUMENT;
+                }
+                if request.flags & server::CONTROL_FLAG_SERIALIZED != 0 {
+                    return status::LIB_RM_VERSION_MISMATCH;
+                }
+                let gpu_known = crate::rmapi::nvpcf::gpu_id(params)
+                    .is_some_and(|gid| gid != 0 && self.gpus.instance_of(gid).is_some());
+                return crate::rmapi::nvpcf::get_power_mode_info(
+                    os,
+                    gpu_known,
+                    params,
+                    nested,
+                    &mut self.nvpcf_scratch,
+                    &mut self.nvpcf_dsm,
+                );
+            }
             if matches!(
                 request.cmd,
                 CMD_OS_UNIX_EXPORT_OBJECT_TO_FD

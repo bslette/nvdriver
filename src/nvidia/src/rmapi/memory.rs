@@ -2320,6 +2320,16 @@ pub trait OsMemory {
     fn signal_event(&mut self, _notif_handle: u64) {}
     /// Posts a dataless OS event to the `nv_rs_rmapi_file*` token from `OsEvent::file`.
     fn post_os_event_file(&mut self, _file: u64) {}
+    /// Evaluates `\_SB.NPCF._DSM` (`osCallACPI_DSM` for NVPCF 1x/2x/3x).
+    fn acpi_call_nvpcf_dsm(
+        &mut self,
+        _acpi_method: u32,
+        _subfunc: u32,
+        _in_len: usize,
+        _io_buf: &mut [u8],
+    ) -> (NvStatus, u16) {
+        (status::NOT_SUPPORTED, 0)
+    }
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.

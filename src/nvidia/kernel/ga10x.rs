@@ -402,16 +402,27 @@ impl Ga10xGpu {
             return;
         }
         let (gpc_mhz, mem_mhz) = boot_clk_offsets_mhz();
-        if (gpc_mhz == 0 && mem_mhz == 0) || self.gmc() {
+        if gpc_mhz == 0 && mem_mhz == 0 {
             self.boot_clk_offsets_applied = true;
             return;
         }
-        let sizes_ok = nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_GET_INFO)
-            .is_some_and(|m| m.param_size as usize == co::GET_INFO_BYTES)
-            && nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_GET_CONTROL)
-                .is_some_and(|m| m.param_size as usize == co::CONTROL_BYTES)
-            && nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_SET_CONTROL)
-                .is_some_and(|m| m.param_size as usize == co::CONTROL_BYTES);
+        let gmc = self.gmc();
+        let cmd_size_ok = |cmd: u32, want: usize| -> bool {
+            if gmc {
+                nv_rs_core::rmapi::abi::gss_legacy(nv_rs_core::rmapi::abi::Abi::Gmc, cmd)
+                    && nv_rs_core::rmapi::server::control_info_in(
+                        nv_rs_core::rmapi::abi::Abi::R580,
+                        cmd,
+                    )
+                    .is_some_and(|m| m.param_size as usize == want)
+            } else {
+                nv_rs_core::rmapi::server::control_info(cmd)
+                    .is_some_and(|m| m.param_size as usize == want)
+            }
+        };
+        let sizes_ok = cmd_size_ok(co::CMD_CLK_DOMAINS_GET_INFO, co::GET_INFO_BYTES)
+            && cmd_size_ok(co::CMD_CLK_DOMAINS_GET_CONTROL, co::CONTROL_BYTES)
+            && cmd_size_ok(co::CMD_CLK_DOMAINS_SET_CONTROL, co::CONTROL_BYTES);
         if !sizes_ok {
             self.boot_clk_offsets_applied = true;
             return;
@@ -1955,13 +1966,20 @@ impl Ga10xGpu {
     }
 
     #[inline(never)]
+    fn gmc_u32_ctrl_unsupported(&self, cmd: u32) -> bool {
+        self.gmc()
+            && !nv_rs_core::rmapi::server::control_info(cmd).is_some_and(|m| m.param_size == 4)
+    }
+
+    #[inline(never)]
     fn query_aux_power_state_locked(&mut self) -> Option<u32> {
-        if self.gmc() {
+        let cmd = fw::CMD_INTERNAL_PERF_GET_AUX_POWER_STATE;
+        if self.gmc_u32_ctrl_unsupported(cmd) {
             return None;
         }
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
         let mut p = [0u8; 4];
-        match self.rm_control_with_copyback(c, s, fw::CMD_INTERNAL_PERF_GET_AUX_POWER_STATE, &mut p)
+        match self.rm_control_with_copyback(c, s, cmd, &mut p)
         {
             Ok((0, true)) => Some(u32::from_le_bytes(p)),
             Ok((0, false)) => {
@@ -2007,9 +2025,8 @@ impl Ga10xGpu {
         val: u32,
         label: &'static [u8],
     ) -> Result<(u32, Option<u32>), i32> {
-        // The PERF power-state and aux-power-state controls have unverified 615 layouts under
-        // GMCAPI-release GSP-RM; refuse before dispatching any RPC.
-        if self.gmc() {
+        // In GMCAPI mode, only dispatch if the active profile table confirms the 4-byte layout.
+        if self.gmc_u32_ctrl_unsupported(cmd) {
             ga10x_gsp::note(
                 self.pci,
                 b"gmc: PERF power control off: GMCAPI-release 615 layouts not verified (cmd, val)\0",

@@ -63,6 +63,7 @@
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "acpi_power_adapter.h"
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
@@ -104,6 +105,7 @@ extern int nv_rs_rmapi_prepare_alloc(bool control_node, const u8 *top, size_t to
                                      u64 *address, size_t *length);
 extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *params,
                                    size_t params_length, u64 *input, u64 *output, size_t *length);
+extern void nv_rs_rmapi_notify_nvpcf(void *node);
 extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u8 *params, size_t params_length, u8 *nested, size_t nested_length,
@@ -8639,12 +8641,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         }
         if (nv_rs_rmapi_nested_plan(top, request.size, params, length, &nested_in, &nested_out,
                                     &nested_len) == 1 && nested_len) {
-            nested = kvmalloc(nested_len, GFP_KERNEL);
+            nested = nested_in ? kvmalloc(nested_len, GFP_KERNEL)
+                               : kvzalloc(nested_len, GFP_KERNEL);
             if (!nested) {
                 result = -ENOMEM;
                 goto out;
             }
-            if (copy_from_user(nested, u64_to_user_ptr(nested_in), nested_len)) {
+            if (nested_in &&
+                copy_from_user(nested, u64_to_user_ptr(nested_in), nested_len)) {
                 result = nv_rs_rmapi_copy_fault(request.command, top, request.size, false);
                 length = 0;
                 nested_len = 0;
@@ -8750,9 +8754,22 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             break;
         }
     }
-    if (nested_len && copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len)) {
-        reply_copied = false;
-        nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
+    if (nested_len && nested_out) {
+        u64 post_in = 0, post_out = nested_out;
+        size_t post_len = nested_len;
+        size_t copy_len = nested_len;
+
+        if (nv_rs_rmapi_nested_plan(top, request.size, params, length, &post_in, &post_out,
+                                    &post_len) == 1) {
+            if (!post_out || !post_len)
+                copy_len = 0;
+            else if (post_len < copy_len)
+                copy_len = post_len;
+        }
+        if (copy_len && copy_to_user(u64_to_user_ptr(post_out), nested, copy_len)) {
+            reply_copied = false;
+            nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
+        }
     }
     if (length && copy_to_user(u64_to_user_ptr(address), params, length)) {
         reply_copied = false;
@@ -9044,6 +9061,31 @@ void nv_rs_rmapi_file_post(u64 owner)
         return;
     set_bit(0, &context->events);
     wake_up_interruptible(&context->wait);
+}
+
+u32 nv_rs_rmapi_acpi_call_nvpcf_dsm(u32 acpi_method,
+                                    u32 subfunc,
+                                    const u8 *in_buf,
+                                    u16 in_size,
+                                    u8 *out_buf,
+                                    u16 *out_cap_and_len);
+u32 nv_rs_rmapi_acpi_call_nvpcf_dsm(u32 acpi_method,
+                                    u32 subfunc,
+                                    const u8 *in_buf,
+                                    u16 in_size,
+                                    u8 *out_buf,
+                                    u16 *out_cap_and_len)
+{
+    return nv_rs_acpi_call_nvpcf_dsm(acpi_method, subfunc, in_buf, in_size,
+                                     out_buf, out_cap_and_len);
+}
+
+static void nv_rs_rmapi_nvpcf_notify_trampoline(void)
+{
+    mutex_lock(&nv_rs_rmapi_lock);
+    if (nv_rs_rmapi_state)
+        nv_rs_rmapi_notify_nvpcf(nv_rs_rmapi_state);
+    mutex_unlock(&nv_rs_rmapi_lock);
 }
 
 /* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
@@ -9804,6 +9846,7 @@ int nv_rs_rmapi_node_init(void)
         kvfree(state);
         return result;
     }
+    nv_rs_acpi_set_nvpcf_notify_cb(nv_rs_rmapi_nvpcf_notify_trampoline);
     {
         unsigned long flags;
         spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
@@ -10058,6 +10101,7 @@ void nv_rs_rmapi_node_exit(void)
         unregister_chrdev_region(MKDEV(NV_RS_COMPAT_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
         nv_rs_compat_gpu_registered = false;
     }
+    nv_rs_acpi_set_nvpcf_notify_cb(NULL);
     if (nv_rs_compat_ctl_registered) {
         device_destroy(nv_rs_compat_class, MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR));
         cdev_del(&nv_rs_compat_ctl_cdev);

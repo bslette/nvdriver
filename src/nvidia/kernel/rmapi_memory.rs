@@ -180,6 +180,14 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
     fn nv_rs_rmapi_os_sleep_us(microseconds: u32);
+    fn nv_rs_rmapi_acpi_call_nvpcf_dsm(
+        acpi_method: u32,
+        subfunc: u32,
+        in_buf: *const u8,
+        in_size: u16,
+        out_buf: *mut u8,
+        out_cap_and_len: *mut u16,
+    ) -> u32;
 }
 
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
@@ -737,6 +745,32 @@ impl OsMemory for KernelOs {
             // SAFETY: caller holds `nv_rs_rmapi_lock` so `file` remains valid.
             unsafe { nv_rs_rmapi_file_post(file) };
         }
+    }
+    fn acpi_call_nvpcf_dsm(
+        &mut self,
+        acpi_method: u32,
+        subfunc: u32,
+        in_len: usize,
+        io_buf: &mut [u8],
+    ) -> (NvStatus, u16) {
+        let mut cap_len = io_buf.len().min(u16::MAX as usize) as u16;
+        let clamped_in = in_len.min(io_buf.len()).min(u16::MAX as usize) as u16;
+        let ptr = if io_buf.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            io_buf.as_mut_ptr()
+        };
+        let st = unsafe {
+            nv_rs_rmapi_acpi_call_nvpcf_dsm(
+                acpi_method,
+                subfunc,
+                ptr,
+                clamped_in,
+                ptr,
+                &mut cap_len,
+            )
+        };
+        (NvStatus(st), cap_len)
     }
 }
 

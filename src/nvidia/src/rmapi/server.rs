@@ -769,6 +769,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         (!resource.invalidated).then_some(resource.instance_id)
     }
 
+    /// Finds a direct live child of `(client, parent)` with exact external class ID `class_id`.
+    pub fn find_child_of_class(&self, client: u32, parent: u32, class_id: u32) -> Option<u32> {
+        self.resources.iter().flatten().find_map(|r| {
+            (r.client == client && r.parent == parent && r.class == class_id && !r.invalidated)
+                .then_some(r.handle)
+        })
+    }
+
     /// The share policies recorded for a client by 0xd04.
     pub fn share_list(&self, client: u32) -> Option<&ShareList> {
         let slot = self.client_slot(client)?;
@@ -2104,6 +2112,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         || left.iter().flatten().any(|c| c.handle == handle)
                         || right.iter().flatten().any(|c| c.handle == handle)
                 })
+            }
+            0x0000_0d02 => {
+                if params.len() < 12 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let h_parent = crate::le::u32(params, 0);
+                let class_id = crate::le::u32(params, 4);
+                if self.object(request.client, h_parent).is_none() {
+                    return status::OBJECT_NOT_FOUND;
+                }
+                if let Some(child) = self.find_child_of_class(request.client, h_parent, class_id) {
+                    crate::le::set::u32(params, 8, child);
+                    status::OK
+                } else {
+                    crate::le::set::u32(params, 8, 0);
+                    status::OBJECT_NOT_FOUND
+                }
             }
             // R620 OS-Unix client control `NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL` (4 bytes):
             // explicitly report `NV0000_CTRL_OS_UNIX_MEMACCT_IMPL_NONE` (0).

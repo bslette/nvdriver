@@ -52,6 +52,19 @@ extern int nv_rs_ga10x_set_aux_power_state(u32 gpu_id,
 #define NV_RS_DSM_ERROR_UNSPECIFIED        0x80000001u
 #define NV_RS_DSM_ERROR_PARM_INVALID       0x80000003u
 
+#define NV_RS_NVPCF_NOTIFY_EVENT           0xc0u
+#define NV_RS_NVPCF_METHOD_2X              0x09u
+#define NV_RS_NVPCF_METHOD_1X              0x0bu
+#define NV_RS_NVPCF_METHOD_3X              0x0cu
+#define NV_RS_NVPCF_1X_REV                 0x100u
+#define NV_RS_NVPCF_2X_REV                 0x200u
+#define NV_RS_NVPCF_3X_REV                 0x300u
+
+#define NV_RS_RM_OK                        0x00u
+#define NV_RS_RM_ERR_BUFFER_TOO_SMALL      0x02u
+#define NV_RS_RM_ERR_INVALID_ARGUMENT      0x1fu
+#define NV_RS_RM_ERR_NOT_SUPPORTED         0x56u
+
 static const guid_t nv_rs_gps_guid = GUID_INIT(
     0xA3132D01u, 0x8CDAu, 0x49BAu,
     0xA5u, 0x2Eu, 0xBCu, 0x9Du, 0x46u, 0xDFu, 0x6Bu, 0x81u);
@@ -64,6 +77,9 @@ static const guid_t nv_rs_nvhg_guid = GUID_INIT(
 static const guid_t nv_rs_mxm_guid = GUID_INIT(
     0x4004A400u, 0x917Du, 0x4CF2u,
     0xB8u, 0x9Cu, 0x79u, 0xB6u, 0x2Fu, 0xD5u, 0x56u, 0x65u);
+static const guid_t nv_rs_nvpcf_guid = GUID_INIT(
+    0x36B49710u, 0x2483u, 0x11E7u,
+    0x95u, 0x98u, 0x08u, 0x00u, 0x20u, 0x0Cu, 0x9Au, 0x66u);
 
 struct nv_rs_acpi_slot {
     bool in_use;
@@ -92,6 +108,10 @@ static struct nv_rs_acpi_slot acpi_slots[NV_RS_ACPI_MAX_GPUS];
 
 static acpi_handle psr_device_handle;
 static bool psr_handler_installed;
+static acpi_handle npcf_device_handle;
+static bool npcf_handler_installed;
+static DEFINE_MUTEX(npcf_cb_lock);
+static nv_rs_acpi_nvpcf_notify_fn npcf_notify_cb;
 static DEFINE_MUTEX(psr_state_lock);
 static bool psr_logged;
 static u32 psr_logged_ac;
@@ -102,6 +122,9 @@ static void nv_rs_acpi_psr_work_fn(struct work_struct *work);
 static DECLARE_WORK(psr_work, nv_rs_acpi_psr_work_fn);
 static void nv_rs_acpi_psr_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(psr_retry_work, nv_rs_acpi_psr_retry_fn);
+static void nv_rs_acpi_npcf_work_fn(struct work_struct *work);
+static DECLARE_WORK(npcf_work, nv_rs_acpi_npcf_work_fn);
+static void nv_rs_acpi_npcf_notify(acpi_handle handle, u32 event_type, void *data);
 
 static u32 nv_rs_acpi_gpu_id(struct pci_dev *pdev)
 {
@@ -543,12 +566,31 @@ int nv_rs_acpi_power_init(void)
         else
             pr_warn("nvidia_rs: failed to install ACPI _PSR notifier (0x%x)\n", ast);
     }
+
+    npcf_device_handle = NULL;
+    npcf_handler_installed = false;
+    ast = acpi_get_handle(NULL, "\\_SB.NPCF", &npcf_device_handle);
+    if (ACPI_SUCCESS(ast) && npcf_device_handle) {
+        ast = acpi_install_notify_handler(npcf_device_handle, ACPI_ALL_NOTIFY,
+                                          nv_rs_acpi_npcf_notify, NULL);
+        if (ACPI_SUCCESS(ast))
+            npcf_handler_installed = true;
+        else
+            pr_warn("nvidia_rs: failed to install ACPI NVPCF notifier (0x%x)\n", ast);
+    }
     return 0;
 }
 
 void nv_rs_acpi_power_exit(void)
 {
     atomic_set(&psr_exiting, 1);
+    if (npcf_handler_installed && npcf_device_handle) {
+        acpi_remove_notify_handler(npcf_device_handle, ACPI_ALL_NOTIFY,
+                                   nv_rs_acpi_npcf_notify);
+        npcf_handler_installed = false;
+    }
+    cancel_work_sync(&npcf_work);
+    npcf_device_handle = NULL;
     if (psr_handler_installed && psr_device_handle) {
         acpi_remove_notify_handler(psr_device_handle, ACPI_ALL_NOTIFY,
                                    nv_rs_acpi_psr_notify);
@@ -755,6 +797,150 @@ void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci)
     pci_dev_put(pdev_ref);
 }
 
+static void nv_rs_acpi_npcf_work_fn(struct work_struct *work)
+{
+    nv_rs_acpi_nvpcf_notify_fn cb;
+    (void)work;
+
+    if (atomic_read(&psr_exiting))
+        return;
+
+    mutex_lock(&npcf_cb_lock);
+    cb = npcf_notify_cb;
+    if (cb && !atomic_read(&psr_exiting))
+        cb();
+    mutex_unlock(&npcf_cb_lock);
+}
+
+static void nv_rs_acpi_npcf_notify(acpi_handle handle, u32 event_type, void *data)
+{
+    (void)handle;
+    (void)data;
+
+    if (event_type == NV_RS_NVPCF_NOTIFY_EVENT && !atomic_read(&psr_exiting))
+        queue_work(system_wq, &npcf_work);
+}
+
+void nv_rs_acpi_set_nvpcf_notify_cb(nv_rs_acpi_nvpcf_notify_fn cb)
+{
+    mutex_lock(&npcf_cb_lock);
+    npcf_notify_cb = cb;
+    mutex_unlock(&npcf_cb_lock);
+    if (!cb)
+        cancel_work_sync(&npcf_work);
+}
+
+/* Recursive object extraction matching 620.85.02 nv_acpi_extract_object. */
+static u32 nv_rs_acpi_extract_object(const union acpi_object *obj,
+                                     u8 *out_buf,
+                                     u32 cap,
+                                     u32 *out_size)
+{
+    u32 i;
+    u32 total = 0;
+
+    if (!obj || !out_size)
+        return NV_RS_RM_ERR_INVALID_ARGUMENT;
+
+    switch (obj->type) {
+    case ACPI_TYPE_INTEGER: {
+        u32 len = (obj->integer.value > 0xffffffffULL) ? 8u : 4u;
+        u64 val = obj->integer.value;
+
+        *out_size = len;
+        if (cap < len)
+            return NV_RS_RM_ERR_BUFFER_TOO_SMALL;
+        if (!out_buf)
+            return NV_RS_RM_ERR_INVALID_ARGUMENT;
+        memcpy(out_buf, &val, len);
+        return NV_RS_RM_OK;
+    }
+    case ACPI_TYPE_BUFFER: {
+        u32 len = obj->buffer.length;
+
+        *out_size = len;
+        if (cap < len)
+            return NV_RS_RM_ERR_BUFFER_TOO_SMALL;
+        if (len && (!out_buf || !obj->buffer.pointer))
+            return NV_RS_RM_ERR_INVALID_ARGUMENT;
+        if (len)
+            memcpy(out_buf, obj->buffer.pointer, len);
+        return NV_RS_RM_OK;
+    }
+    case ACPI_TYPE_PACKAGE:
+        *out_size = 0;
+        for (i = 0; i < obj->package.count; i++) {
+            u32 elem_size = 0;
+            u32 rem = (total <= cap) ? (cap - total) : 0u;
+            u32 st = nv_rs_acpi_extract_object(&obj->package.elements[i],
+                                               out_buf ? (out_buf + total) : NULL,
+                                               rem,
+                                               &elem_size);
+            total += elem_size;
+            *out_size = total;
+            if (st != NV_RS_RM_OK)
+                return st;
+        }
+        return NV_RS_RM_OK;
+    default:
+        *out_size = 0;
+        return NV_RS_RM_ERR_NOT_SUPPORTED;
+    }
+}
+
+u32 nv_rs_acpi_call_nvpcf_dsm(u32 acpi_method,
+                              u32 subfunc,
+                              const u8 *in_buf,
+                              u16 in_size,
+                              u8 *out_buf,
+                              u16 *out_cap_and_len)
+{
+    acpi_handle handle = npcf_device_handle;
+    union acpi_object argv4;
+    union acpi_object *obj;
+    u32 rev;
+    u32 out_len = 0;
+    u32 cap;
+    u32 st;
+    u8 dummy = 0;
+
+    if (!out_cap_and_len)
+        return NV_RS_RM_ERR_INVALID_ARGUMENT;
+    cap = *out_cap_and_len;
+    if (!handle) {
+        if (ACPI_FAILURE(acpi_get_handle(NULL, "\\_SB.NPCF", &handle)) || !handle)
+            return NV_RS_RM_ERR_NOT_SUPPORTED;
+    }
+
+    switch (acpi_method) {
+    case NV_RS_NVPCF_METHOD_2X:
+        rev = NV_RS_NVPCF_2X_REV;
+        break;
+    case NV_RS_NVPCF_METHOD_1X:
+        rev = NV_RS_NVPCF_1X_REV;
+        break;
+    case NV_RS_NVPCF_METHOD_3X:
+        rev = NV_RS_NVPCF_3X_REV;
+        break;
+    default:
+        return NV_RS_RM_ERR_NOT_SUPPORTED;
+    }
+
+    argv4.buffer.type = ACPI_TYPE_BUFFER;
+    argv4.buffer.length = in_size;
+    argv4.buffer.pointer = (in_buf && in_size) ? (u8 *)in_buf : &dummy;
+    obj = acpi_evaluate_dsm(handle, &nv_rs_nvpcf_guid, rev, subfunc, &argv4);
+    if (!obj) {
+        *out_cap_and_len = 0;
+        return NV_RS_RM_ERR_NOT_SUPPORTED;
+    }
+
+    st = nv_rs_acpi_extract_object(obj, out_buf, cap, &out_len);
+    ACPI_FREE(obj);
+    *out_cap_and_len = (out_len > U16_MAX) ? U16_MAX : (u16)out_len;
+    return st;
+}
+
 void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci)
 {
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
@@ -776,5 +962,22 @@ void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci) { (void)pci; }
 void nv_rs_acpi_invalidate_gpu(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci) { (void)pci; }
+void nv_rs_acpi_set_nvpcf_notify_cb(nv_rs_acpi_nvpcf_notify_fn cb) { (void)cb; }
+u32 nv_rs_acpi_call_nvpcf_dsm(u32 acpi_method,
+                              u32 subfunc,
+                              const u8 *in_buf,
+                              u16 in_size,
+                              u8 *out_buf,
+                              u16 *out_cap_and_len)
+{
+    (void)acpi_method;
+    (void)subfunc;
+    (void)in_buf;
+    (void)in_size;
+    (void)out_buf;
+    if (out_cap_and_len)
+        *out_cap_and_len = 0;
+    return 0x56u;
+}
 
 #endif
